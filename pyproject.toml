@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "busyscrape"
+version = "0.1.0"
+description = "Riga local service business website discovery, technical/UX auditing, and LLM lead-qualification pipeline"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "requests>=2.31.0",
+  "beautifulsoup4>=4.12.0",
+  "lxml>=5.0.0",
+  "pydantic>=2.6.0",
+]
+
+[project.optional-dependencies]
+overture = [
+  "duckdb>=1.1.0",
+]
+dev = [
+  "pytest>=8.0.0",
+]
+
+[project.scripts]
+busyscrape = "busyscrape.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
