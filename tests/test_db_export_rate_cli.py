@@ -247,6 +247,14 @@ class TestDbExportRateCli(unittest.TestCase):
         self.assertEqual(cfg["rate"]["model"], "openai/gpt-4o-mini")
         self.assertEqual(cfg["search"]["provider"], "brave")
 
+    def test_dashboard_cli_parser(self) -> None:
+        from busyscrape.cli import build_parser
+
+        args = build_parser().parse_args(["dashboard", "--port", "4000", "--dev"])
+        self.assertEqual(args.command, "dashboard")
+        self.assertEqual(args.port, 4000)
+        self.assertTrue(args.dev)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -282,12 +282,32 @@ Each line in `canonical` JSONL contains:
 
 ---
 
-## SQLite Schema & Future Dashboard Integration
+## Local Web UI Dashboard (`dashboard/`)
 
-`data/busyscrape.db` runs in **SQLite WAL mode** (`PRAGMA journal_mode=WAL`) with dashboard indexes on `domains` and `ratings`, designed for the exact same split architecture as `carscrape/api/`:
-- Mount `data/busyscrape.db` **strictly read-only** (`file:/data/busyscrape.db?mode=ro`) from a Node.js REST API, paired with a separate `dashboard_state.db` sidecar for bookmarks, notes, tags, and saved filters.
-- **Core tables**:
-  - `places`: Canonical Riga POIs (`place_id`, `osm_id`, `overture_id`, `name`, `neighborhood`, `address`, `bucket_category`, `raw_website`, `is_excluded`, `status`).
+`busyscrape` includes a local Node.js + Express + React/Vite web workbench in [`dashboard/`](dashboard/) for browsing, filtering, mapping, and triaging scraped Riga leads.
+
+- **Strictly Read-Only Scraper DB**: Opens `data/busyscrape.db` (or any `*.db` in `data/`) with `{ readOnly: true }`, paired with a per-DB scoped `data/dashboard_state.db` sidecar for outreach triage statuses (`new`, `shortlisted`, `contacted`, `replied`, `won`, `ignored`), stars, notes, custom tags, and saved filter presets.
+- **5 Views**: **Leads** (filterable/sortable table, keyboard shortcuts `j`/`k`/`Enter`/`s`/`/`/`Esc`, bulk actions, CSV/JSON export, slide-over detail drawer), **Overview** (interactive KPIs & drill-down charts), **Riga Map** (Leaflet + `config/riga_zones.geojson` polygons + clustered pins), **Places** (audit exclusions & unmatched POIs), and **Runs & Costs** (`crawl_runs`, `rate_runs`, `rating_errors`).
+
+### Running the Dashboard
+```bash
+# 1. Install Node dependencies (one-time)
+npm --prefix dashboard install
+
+# 2. Optional: seed a realistic Riga demo database (data/demo.db)
+npm --prefix dashboard run seed-demo
+
+# 3. Launch via CLI shortcut (builds automatically on first run)
+./busyscrape dashboard --open
+# Or dev mode with hot reload:
+./busyscrape dashboard --dev
+# Or directly with npm:
+npm --prefix dashboard run dev
+```
+
+### Core SQLite Tables
+
+- `places`: Canonical Riga POIs (`place_id`, `osm_id`, `overture_id`, `name`, `neighborhood`, `address`, `bucket_category`, `raw_website`, `is_excluded`, `status`).
   - `domains`: One row per unique website (`domain_key`, `canonical_url`, `is_custom_domain`, `cms_platform`, `uses_https`, `has_viewport_meta`, `has_meta_description`, `has_og_tags`, `has_structured_data`, `detected_languages_json`, `booking_or_shop_widget`, `location_count`, `primary_neighborhood`, `primary_category`, `status`, `payload_hash`).
   - `domain_places`: Join table `(domain_key, place_id)` linking multi-location Riga mini-chains to all their storefronts.
   - `ratings`: Cached LLM evaluations keyed by `(domain_key, payload_hash, prompt_hash, model)` with both `overall_score` (lead opportunity) and `site_quality_score` indexed.

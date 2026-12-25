@@ -7,3 +7,7 @@ busyscrape.toml
 .pytest_cache/
 *.log
 .DS_Store
+dashboard/node_modules/
+dashboard/dist/
+dashboard/dist-server/
+dashboard/.vite/

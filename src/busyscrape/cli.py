@@ -5,7 +5,13 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
+import shutil
+import subprocess
+import threading
 import time
+import webbrowser
+from pathlib import Path
 from typing import Sequence
 
 from busyscrape import __version__
@@ -184,6 +190,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_st.add_argument("--sort", choices=["lead_score", "quality_asc", "quality_desc"], default="lead_score", help="Sort order for top domains")
     p_st.add_argument("--json", action="store_true", help="Output stats as JSON")
 
+    # dashboard
+    p_dash = sub.add_parser("dashboard", help="Launch the local web UI dashboard for viewing & triaging leads")
+    p_dash.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
+    p_dash.add_argument("--port", type=int, default=3001, help="Server port (default: 3001)")
+    p_dash.add_argument("--state-db", default=None, help="Override sidecar dashboard_state.db path")
+    p_dash.add_argument("--dev", action="store_true", help="Run Vite dev server + tsx watch API")
+    p_dash.add_argument("--open", action="store_true", help="Open the dashboard URL in your default browser")
+
     # run (full chain)
     p_run = sub.add_parser("run", help="Chain ingest -> [search] -> probe -> export -> [rate]")
     _add_ingest_args(p_run)
@@ -246,6 +260,59 @@ def _print_stats(stats: dict, *, as_json: bool) -> None:
                 f"  {i:2d}. [{row['overall_score']:3d} | {row['lead_tier']:12s} | q={row['site_quality_score']:3d}] "
                 f"{row['domain_key']} ({row['primary_neighborhood']}, {row['cms_platform']}) — {row['business_type']}"
             )
+
+
+def _run_dashboard_command(args: argparse.Namespace, db_path: str) -> int:
+    """Launch the local Node.js + Vite/React dashboard."""
+    repo_root = Path(__file__).resolve().parents[2]
+    dash_dir = repo_root / "dashboard"
+    if not dash_dir.is_dir():
+        logger.error("Dashboard directory not found at %s", dash_dir)
+        return 1
+
+    node_bin = shutil.which("node")
+    npm_bin = shutil.which("npm")
+    if not node_bin or not npm_bin:
+        logger.error("Node.js and npm are required to run the dashboard.")
+        return 1
+
+    if not (dash_dir / "node_modules").exists():
+        logger.error(
+            "Dashboard dependencies are not installed. Run: npm --prefix %s install",
+            dash_dir,
+        )
+        return 1
+
+    env = os.environ.copy()
+    env["HOST"] = args.host
+    env["PORT"] = str(args.port)
+    env["API_PORT"] = str(args.port)
+    env["BUSYSCRAPE_DB"] = db_path
+    if args.state_db:
+        env["BUSYSCRAPE_STATE_DB"] = args.state_db
+
+    if not args.dev:
+        dist_index = dash_dir / "dist" / "index.html"
+        dist_server = dash_dir / "dist-server" / "index.js"
+        if not dist_index.exists() or not dist_server.exists():
+            logger.info("Building dashboard for first run...")
+            build_res = subprocess.run([npm_bin, "run", "build"], cwd=str(dash_dir), env=env)
+            if build_res.returncode != 0:
+                return build_res.returncode
+        cmd = [node_bin, "dist-server/index.js"]
+        url = f"http://{args.host}:{args.port}"
+    else:
+        cmd = [npm_bin, "run", "dev"]
+        url = "http://127.0.0.1:5173"
+
+    if args.open:
+        threading.Timer(1.2, lambda: webbrowser.open(url)).start()
+
+    try:
+        proc = subprocess.run(cmd, cwd=str(dash_dir), env=env)
+        return proc.returncode
+    except KeyboardInterrupt:
+        return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -321,6 +388,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         run_interactive_setup(config_data, target_path=target_path)
         return 0
+
+    if args.command == "dashboard":
+        return _run_dashboard_command(args, db_path)
 
     t_start = time.monotonic()
     db = Database(db_path)
