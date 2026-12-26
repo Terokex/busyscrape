@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import express, { type Express, type Request, type Response } from 'express';
-import { DIST_DIR, ZONES_PATH } from './config.js';
+import { DIST_DIR, TRUST_PROXY, ZONES_PATH } from './config.js';
 import { DbManager } from './dbManager.js';
 import {
   getDomainDetail,
@@ -22,6 +22,7 @@ export interface AppDependencies {
   stateDb: StateDb;
   zonesPath?: string;
   distDir?: string;
+  trustProxy?: boolean | number | string;
 }
 
 function csvEscape(val: unknown): string {
@@ -97,10 +98,38 @@ function strParam(val: unknown): string | undefined {
 
 export function createApp(deps: AppDependencies): Express {
   const app = express();
+  const trustProxy = deps.trustProxy ?? TRUST_PROXY;
+  if (trustProxy !== false) {
+    app.set('trust proxy', trustProxy);
+  }
   app.use(express.json({ limit: '1mb' }));
 
   const zonesPath = deps.zonesPath ?? ZONES_PATH;
   const distDir = deps.distDir ?? DIST_DIR;
+
+  app.get('/api/health', (_req: Request, res: Response) => {
+    try {
+      const stateDbOk = deps.stateDb.ping();
+      const databases = deps.dbManager.listDatabases();
+      const defaultDb = databases.find((d) => d.isDefault);
+      const uiBuilt = fs.existsSync(path.join(distDir, 'index.html'));
+      res.json({
+        status: 'ok',
+        uptime_seconds: Math.floor(process.uptime()),
+        pid: process.pid,
+        ui_built: uiBuilt,
+        databases_count: databases.length,
+        default_db_exists: Boolean(defaultDb?.exists),
+        state_db_ok: stateDbOk,
+      });
+    } catch (err) {
+      res.status(503).json({
+        status: 'error',
+        error: (err as Error).message,
+        state_db_ok: false,
+      });
+    }
+  });
 
   app.get('/api/databases', (_req: Request, res: Response) => {
     res.json({ databases: deps.dbManager.listDatabases() });
@@ -477,13 +506,37 @@ export function createApp(deps: AppDependencies): Express {
   // Production static SPA fallback
   const indexHtml = path.join(distDir, 'index.html');
   if (fs.existsSync(indexHtml)) {
-    app.use(express.static(distDir));
+    app.use(
+      express.static(distDir, {
+        setHeaders(res, filePath) {
+          if (filePath === indexHtml) {
+            res.setHeader('Cache-Control', 'no-cache');
+          } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          }
+        },
+      })
+    );
     app.get('*', (req: Request, res: Response) => {
       if (req.path.startsWith('/api/')) {
         res.status(404).json({ error: 'Not found' });
         return;
       }
+      res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(indexHtml);
+    });
+  } else {
+    app.get('*', (req: Request, res: Response) => {
+      if (req.path.startsWith('/api/')) {
+        res.status(404).json({ error: 'Not found' });
+        return;
+      }
+      res
+        .status(503)
+        .type('text/plain')
+        .send(
+          'Dashboard frontend is not built (missing dist/index.html). Run "npm --prefix dashboard run build" and restart.'
+        );
     });
   }
 

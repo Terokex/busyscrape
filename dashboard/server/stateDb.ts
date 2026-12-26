@@ -78,6 +78,11 @@ export class StateDb {
     this.db.close();
   }
 
+  ping(): boolean {
+    const row = this.db.prepare('SELECT 1 AS ok').get();
+    return Boolean(row && Number(row.ok) === 1);
+  }
+
   getTriageMap(dbId: string): Map<string, TriageRecord> {
     const map = new Map<string, TriageRecord>();
     const rows = this.db

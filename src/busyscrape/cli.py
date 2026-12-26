@@ -143,7 +143,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_sr.add_argument("--cache-ttl-days", type=int, default=90, help="Search cache TTL in days (default: 90)")
     p_sr.add_argument("--neighborhood", default=None, help="Filter places by Riga neighborhood")
     p_sr.add_argument("--category", default=None, help="Filter places by bucket category")
-    p_sr.add_argument("--delay", type=float, default=0.25, help="Delay between search API requests (default: 0.25s)")
+    p_sr.add_argument("-c", "--concurrency", dest="search_concurrency", type=int, default=None, help="Parallel search API workers (default: 32)")
+    p_sr.add_argument("--verify-concurrency", dest="search_verify_concurrency", type=int, default=None, help="Parallel homepage verification workers (default: 32)")
+    p_sr.add_argument("--rate-limit", dest="search_rate_limit", type=float, default=None, help="Max live search requests/sec (default: 50 for Brave, 0=unlimited)")
+    p_sr.add_argument("--delay", type=float, default=None, help="Optional minimum delay in seconds between search API requests (default: 0.0)")
+    p_sr.add_argument("--max-retries", dest="search_max_retries", type=int, default=None, help="Max retries on 429/5xx/network errors (default: 3)")
     p_sr.add_argument("--timeout", type=float, default=15.0, help="Search/verification HTTP timeout (default: 15.0s)")
     p_sr.add_argument("--filters-file", default=DEFAULT_FILTERS_PATH, help="Filters JSON file")
     p_sr.add_argument("--dry-run", action="store_true", help="Show candidate counts without calling search API")
@@ -192,11 +196,21 @@ def build_parser() -> argparse.ArgumentParser:
 
     # dashboard
     p_dash = sub.add_parser("dashboard", help="Launch the local web UI dashboard for viewing & triaging leads")
-    p_dash.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
+    p_dash.add_argument("--host", default=None, help="Bind address (default: 127.0.0.1, or 0.0.0.0 with --pm2)")
     p_dash.add_argument("--port", type=int, default=3001, help="Server port (default: 3001)")
     p_dash.add_argument("--state-db", default=None, help="Override sidecar dashboard_state.db path")
     p_dash.add_argument("--dev", action="store_true", help="Run Vite dev server + tsx watch API")
     p_dash.add_argument("--open", action="store_true", help="Open the dashboard URL in your default browser")
+    p_dash.add_argument("--rebuild", action="store_true", help="Rebuild the dashboard frontend & server bundle before starting")
+    p_dash.add_argument(
+        "--pm2",
+        nargs="?",
+        const="start",
+        default=None,
+        choices=["start", "restart", "stop", "delete", "status", "logs"],
+        help="Manage the always-on dashboard via PM2 (default action: start)",
+    )
+    p_dash.add_argument("--pm2-name", default="busyscrape-dashboard", help="PM2 process name (default: busyscrape-dashboard)")
 
     # run (full chain)
     p_run = sub.add_parser("run", help="Chain ingest -> [search] -> probe -> export -> [rate]")
@@ -208,6 +222,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--search-base-url", default=None, help="Search provider base URL")
     p_run.add_argument("--search-api-key", default=None, help="Search provider API key")
     p_run.add_argument("--max-queries", type=int, default=100, help="Max search queries if --with-search is set")
+    p_run.add_argument("--search-concurrency", type=int, default=None, help="Parallel search API workers if --with-search is set")
+    p_run.add_argument("--search-rate-limit", type=float, default=None, help="Max search requests/sec if --with-search is set")
     p_run.add_argument("--with-rate", action="store_true", help="Run LLM rating stage after export")
     p_run.add_argument("--rate-provider", choices=list_provider_names(), default=None, help="AI provider preset for rate")
     p_run.add_argument("--rate-api-base", default=None, help="AI API base URL for rate")
@@ -263,12 +279,74 @@ def _print_stats(stats: dict, *, as_json: bool) -> None:
 
 
 def _run_dashboard_command(args: argparse.Namespace, db_path: str) -> int:
-    """Launch the local Node.js + Vite/React dashboard."""
+    """Launch the local Node.js + Vite/React dashboard or manage it via PM2."""
     repo_root = Path(__file__).resolve().parents[2]
     dash_dir = repo_root / "dashboard"
     if not dash_dir.is_dir():
         logger.error("Dashboard directory not found at %s", dash_dir)
         return 1
+
+    host = args.host or ("0.0.0.0" if getattr(args, "pm2", None) else "127.0.0.1")
+
+    env = os.environ.copy()
+    env["HOST"] = host
+    env["PORT"] = str(args.port)
+    env["API_PORT"] = str(args.port)
+    env["BUSYSCRAPE_DB"] = db_path
+    if args.state_db:
+        env["BUSYSCRAPE_STATE_DB"] = args.state_db
+
+    pm2_action = getattr(args, "pm2", None)
+    if pm2_action:
+        if args.dev:
+            logger.error("--dev cannot be combined with --pm2.")
+            return 1
+
+        pm2_bin = shutil.which("pm2")
+        if not pm2_bin:
+            logger.error("PM2 is not installed or not in PATH. Install it globally with: npm install -g pm2")
+            return 1
+
+        pm2_name = getattr(args, "pm2_name", "busyscrape-dashboard")
+        env["PM2_APP_NAME"] = pm2_name
+
+        if pm2_action in ("start", "restart"):
+            node_bin = shutil.which("node")
+            npm_bin = shutil.which("npm")
+            if not node_bin or not npm_bin:
+                logger.error("Node.js and npm are required to run the dashboard.")
+                return 1
+            if not (dash_dir / "node_modules").exists():
+                logger.error(
+                    "Dashboard dependencies are not installed. Run: npm --prefix %s install",
+                    dash_dir,
+                )
+                return 1
+            ecosystem_file = repo_root / "ecosystem.config.cjs"
+            if not ecosystem_file.is_file():
+                logger.error("PM2 ecosystem file not found at %s", ecosystem_file)
+                return 1
+
+            dist_index = dash_dir / "dist" / "index.html"
+            dist_server = dash_dir / "dist-server" / "index.js"
+            if getattr(args, "rebuild", False) or pm2_action == "restart" or not dist_index.exists() or not dist_server.exists():
+                logger.info("Building dashboard bundle...")
+                build_res = subprocess.run([npm_bin, "run", "build"], cwd=str(dash_dir), env=env)
+                if build_res.returncode != 0:
+                    return build_res.returncode
+
+            res = subprocess.run(
+                [pm2_bin, "startOrRestart", str(ecosystem_file), "--update-env"],
+                cwd=str(repo_root),
+                env=env,
+            )
+            if res.returncode == 0:
+                logger.info("Dashboard running under PM2 (%s) at http://%s:%s", pm2_name, host, args.port)
+                logger.info("To persist across server reboots, run: pm2 save && pm2 startup")
+            return res.returncode
+
+        res = subprocess.run([pm2_bin, pm2_action, pm2_name], cwd=str(repo_root), env=env)
+        return res.returncode
 
     node_bin = shutil.which("node")
     npm_bin = shutil.which("npm")
@@ -283,24 +361,16 @@ def _run_dashboard_command(args: argparse.Namespace, db_path: str) -> int:
         )
         return 1
 
-    env = os.environ.copy()
-    env["HOST"] = args.host
-    env["PORT"] = str(args.port)
-    env["API_PORT"] = str(args.port)
-    env["BUSYSCRAPE_DB"] = db_path
-    if args.state_db:
-        env["BUSYSCRAPE_STATE_DB"] = args.state_db
-
     if not args.dev:
         dist_index = dash_dir / "dist" / "index.html"
         dist_server = dash_dir / "dist-server" / "index.js"
-        if not dist_index.exists() or not dist_server.exists():
-            logger.info("Building dashboard for first run...")
+        if getattr(args, "rebuild", False) or not dist_index.exists() or not dist_server.exists():
+            logger.info("Building dashboard...")
             build_res = subprocess.run([npm_bin, "run", "build"], cwd=str(dash_dir), env=env)
             if build_res.returncode != 0:
                 return build_res.returncode
         cmd = [node_bin, "dist-server/index.js"]
-        url = f"http://{args.host}:{args.port}"
+        url = f"http://{host}:{args.port}"
     else:
         cmd = [npm_bin, "run", "dev"]
         url = "http://127.0.0.1:5173"
@@ -397,6 +467,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         prb_cfg = config_data.get("probe") or {}
         rt_cfg = config_data.get("rate") or {}
+        sr_cfg = config_data.get("search") or {}
 
         if args.command == "ingest":
             run_ingest(
@@ -433,7 +504,27 @@ def main(argv: Sequence[str] | None = None) -> int:
                     category=args.category,
                     dry_run=args.dry_run,
                     timeout=args.timeout,
-                    delay=args.delay,
+                    delay=args.delay if args.delay is not None else float(sr_cfg.get("delay", 0.0)),
+                    concurrency=(
+                        args.search_concurrency
+                        if args.search_concurrency is not None
+                        else int(sr_cfg.get("concurrency", 32))
+                    ),
+                    verify_concurrency=(
+                        args.search_verify_concurrency
+                        if args.search_verify_concurrency is not None
+                        else int(sr_cfg.get("verify_concurrency", 32))
+                    ),
+                    rate_limit=(
+                        args.search_rate_limit
+                        if args.search_rate_limit is not None
+                        else (float(sr_cfg["rate_limit"]) if sr_cfg.get("rate_limit") is not None else None)
+                    ),
+                    max_retries=(
+                        args.search_max_retries
+                        if args.search_max_retries is not None
+                        else int(sr_cfg.get("max_retries", 3))
+                    ),
                     filters_file=args.filters_file,
                 ),
             )
@@ -548,6 +639,19 @@ def main(argv: Sequence[str] | None = None) -> int:
                         max_queries=args.max_queries,
                         neighborhood=args.neighborhood,
                         category=args.category,
+                        delay=float(sr_cfg.get("delay", 0.0)),
+                        concurrency=(
+                            args.search_concurrency
+                            if args.search_concurrency is not None
+                            else int(sr_cfg.get("concurrency", 32))
+                        ),
+                        verify_concurrency=int(sr_cfg.get("verify_concurrency", 32)),
+                        rate_limit=(
+                            args.search_rate_limit
+                            if args.search_rate_limit is not None
+                            else (float(sr_cfg["rate_limit"]) if sr_cfg.get("rate_limit") is not None else None)
+                        ),
+                        max_retries=int(sr_cfg.get("max_retries", 3)),
                         filters_file=args.filters_file,
                     ),
                 )

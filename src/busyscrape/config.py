@@ -292,7 +292,11 @@ class SearchConfig:
     category: str | None = None
     dry_run: bool = False
     timeout: float = 15.0
-    delay: float = 0.25
+    delay: float = 0.0
+    concurrency: int = 32
+    verify_concurrency: int = 32
+    rate_limit: float | None = None
+    max_retries: int = 3
     filters_file: str = DEFAULT_FILTERS_PATH
 
 

@@ -3,6 +3,7 @@ import json
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from busyscrape.cli import main
 from busyscrape.config import ExportConfig, RateConfig
@@ -254,6 +255,30 @@ class TestDbExportRateCli(unittest.TestCase):
         self.assertEqual(args.command, "dashboard")
         self.assertEqual(args.port, 4000)
         self.assertTrue(args.dev)
+        self.assertIsNone(args.pm2)
+
+        pm2_default = build_parser().parse_args(["dashboard", "--pm2"])
+        self.assertEqual(pm2_default.pm2, "start")
+        self.assertEqual(pm2_default.pm2_name, "busyscrape-dashboard")
+
+        pm2_restart = build_parser().parse_args(
+            ["dashboard", "--pm2", "restart", "--port", "8080", "--host", "0.0.0.0", "--rebuild", "--pm2-name", "custom-dash"]
+        )
+        self.assertEqual(pm2_restart.pm2, "restart")
+        self.assertEqual(pm2_restart.port, 8080)
+        self.assertEqual(pm2_restart.host, "0.0.0.0")
+        self.assertTrue(pm2_restart.rebuild)
+        self.assertEqual(pm2_restart.pm2_name, "custom-dash")
+
+    def test_dashboard_pm2_guards(self) -> None:
+        from busyscrape.cli import _run_dashboard_command, build_parser
+
+        args_conflict = build_parser().parse_args(["dashboard", "--dev", "--pm2"])
+        self.assertEqual(_run_dashboard_command(args_conflict, "data/busyscrape.db"), 1)
+
+        args_pm2 = build_parser().parse_args(["dashboard", "--pm2", "status"])
+        with patch("busyscrape.cli.shutil.which", return_value=None):
+            self.assertEqual(_run_dashboard_command(args_pm2, "data/busyscrape.db"), 1)
 
 
 if __name__ == "__main__":

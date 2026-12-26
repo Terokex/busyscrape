@@ -305,6 +305,55 @@ npm --prefix dashboard run seed-demo
 npm --prefix dashboard run dev
 ```
 
+### Always-On Central Server Deployment (PM2)
+
+To keep the dashboard continuously accessible from a central server (with automatic restarts, `ready` IPC signaling, and graceful `SIGTERM` shutdown), use the included [`ecosystem.config.cjs`](ecosystem.config.cjs):
+
+```bash
+# 1. One-time server setup
+npm install -g pm2
+npm --prefix dashboard install
+npm --prefix dashboard run build
+
+# 2. Start on 0.0.0.0:3001 via PM2 (or use npm / busyscrape CLI shortcuts)
+pm2 start ecosystem.config.cjs
+# Alternatives:
+#   npm --prefix dashboard run pm2:start
+#   ./busyscrape dashboard --pm2
+#   ./busyscrape dashboard --pm2 restart --port 3001 --host 0.0.0.0
+
+# 3. Persist across server reboots
+pm2 save
+pm2 startup
+```
+
+Common lifecycle commands:
+```bash
+./busyscrape dashboard --pm2 status   # or: npm --prefix dashboard run pm2:status
+./busyscrape dashboard --pm2 logs     # or: npm --prefix dashboard run pm2:logs
+./busyscrape dashboard --pm2 restart  # rebuilds bundle & reloads via startOrRestart
+./busyscrape dashboard --pm2 stop     # or: npm --prefix dashboard run pm2:stop
+./busyscrape dashboard --pm2 delete   # or: npm --prefix dashboard run pm2:delete
+```
+
+If you run the dashboard strictly behind a local reverse proxy (Nginx, Caddy, Traefik) on the same host, bind to `127.0.0.1` instead of `0.0.0.0` and enable Express `trust proxy`:
+```bash
+TRUST_PROXY=loopback pm2 start ecosystem.config.cjs --env local --update-env
+```
+
+| Variable | Default (`ecosystem.config.cjs`) | Description |
+|---|---|---|
+| `HOST` | `0.0.0.0` (`127.0.0.1` with `--env local`) | Bind address for the HTTP server |
+| `PORT` | `3001` | Listening port |
+| `BUSYSCRAPE_DB` | `data/busyscrape.db` | Default scraper SQLite database path |
+| `BUSYSCRAPE_STATE_DB` | `data/dashboard_state.db` | Sidecar triage/presets SQLite database path |
+| `BUSYSCRAPE_DATA_DIR` | `data` | Directory scanned for selectable `*.db` files |
+| `TRUST_PROXY` | unset (`false`) | Express `trust proxy` setting (`true`, `loopback`, hop count, etc.) |
+| `PM2_APP_NAME` | `busyscrape-dashboard` | PM2 process name |
+
+- **Health Check**: `GET /api/health` returns HTTP `200` with `{ "status": "ok", "uptime_seconds": ..., "ui_built": true, "state_db_ok": true, ... }` (or `503` if the state DB is unavailable).
+- **Concurrent Scraping Safety**: Because `busyscrape.db` uses SQLite WAL mode and the dashboard opens it strictly read-only (`{ readOnly: true }`), you can run `./busyscrape ingest|probe|rate` on the central server while the PM2 dashboard stays online. Keep PM2 `instances: 1` (`exec_mode: 'fork'`) so `dashboard_state.db` has a single writer.
+
 ### Core SQLite Tables
 
 - `places`: Canonical Riga POIs (`place_id`, `osm_id`, `overture_id`, `name`, `neighborhood`, `address`, `bucket_category`, `raw_website`, `is_excluded`, `status`).

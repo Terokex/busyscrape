@@ -11,7 +11,13 @@
     "start": "node dist-server/index.js",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.server.json --noEmit",
     "seed-demo": "node scripts/seed-demo.mjs",
-    "test": "tsx --test server/__tests__/*.test.ts"
+    "test": "tsx --test server/__tests__/*.test.ts",
+    "pm2:start": "npm run build && pm2 startOrRestart ../ecosystem.config.cjs --update-env",
+    "pm2:restart": "npm run build && pm2 startOrRestart ../ecosystem.config.cjs --update-env",
+    "pm2:stop": "pm2 stop busyscrape-dashboard",
+    "pm2:delete": "pm2 delete busyscrape-dashboard",
+    "pm2:logs": "pm2 logs busyscrape-dashboard",
+    "pm2:status": "pm2 status busyscrape-dashboard"
   },
   "dependencies": {
     "express": "^4.21.2",

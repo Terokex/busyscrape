@@ -1,15 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { DatabaseSync } from 'node:sqlite';
+import { DASHBOARD_DIR, ZONES_PATH, parseTrustProxy } from '../config.js';
 import { buildSignals, matchesGapFilter } from '../signals.js';
 import { DbManager } from '../dbManager.js';
 import { StateDb } from '../stateDb.js';
 import { createApp } from '../routes.js';
-import { ZONES_PATH } from '../config.js';
 
 function createTempDir(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'busyscrape-dash-test-'));
@@ -242,10 +243,100 @@ test('API handles missing DB gracefully, serves slash-containing domain keys, is
 
     const zonesRes = await fetch(`${base}/api/geo/zones?db=alpha.db`).then((r) => r.json());
     assert.equal(zonesRes.counts.domainCounts.Centrs, 1);
+
+    // 7. Health endpoint and missing-dist 503 fallback
+    const healthRes = await fetch(`${base}/api/health`).then((r) => r.json());
+    assert.equal(healthRes.status, 'ok');
+    assert.equal(healthRes.state_db_ok, true);
+    assert.equal(healthRes.ui_built, false);
+    assert.ok(healthRes.databases_count >= 2);
+
+    const uiMissingRes = await fetch(`${base}/`);
+    assert.equal(uiMissingRes.status, 503);
+    const uiMissingText = await uiMissingRes.text();
+    assert.ok(uiMissingText.includes('npm --prefix dashboard run build'));
   } finally {
     server.closeAllConnections?.();
     server.close();
     stateDb.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('parseTrustProxy parses boolean, numeric, and string values', () => {
+  assert.equal(parseTrustProxy(undefined), false);
+  assert.equal(parseTrustProxy('false'), false);
+  assert.equal(parseTrustProxy('0'), false);
+  assert.equal(parseTrustProxy('true'), true);
+  assert.equal(parseTrustProxy('1'), 1);
+  assert.equal(parseTrustProxy('loopback'), 'loopback');
+});
+
+test('server signals PM2 ready over IPC, serves /api/health, and exits cleanly on SIGTERM', async () => {
+  const tmpDir = createTempDir();
+  const stateDbPath = path.join(tmpDir, 'state.db');
+  const tsxBin = path.join(DASHBOARD_DIR, 'node_modules', '.bin', 'tsx');
+
+  const child = spawn(tsxBin, ['server/index.ts'], {
+    cwd: DASHBOARD_DIR,
+    env: {
+      ...process.env,
+      HOST: '127.0.0.1',
+      PORT: '0',
+      BUSYSCRAPE_STATE_DB: stateDbPath,
+    },
+    stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+  });
+
+  let stdout = '';
+  let stderr = '';
+  child.stdout?.on('data', (chunk) => {
+    stdout += chunk.toString();
+  });
+  child.stderr?.on('data', (chunk) => {
+    stderr += chunk.toString();
+  });
+
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        reject(new Error(`Timed out waiting for IPC ready. stdout=${stdout} stderr=${stderr}`));
+      }, 10000);
+      child.once('message', (msg) => {
+        if (msg === 'ready') {
+          clearTimeout(timeout);
+          resolve();
+        }
+      });
+      child.once('exit', (code) => {
+        clearTimeout(timeout);
+        reject(new Error(`Server exited early with code ${code}. stdout=${stdout} stderr=${stderr}`));
+      });
+    });
+
+    const match = stdout.match(/http:\/\/127\.0\.0\.1:(\d+)/);
+    assert.ok(match, `Expected bound port in stdout, got: ${stdout}`);
+    const port = Number(match[1]);
+
+    const healthRes = await fetch(`http://127.0.0.1:${port}/api/health`);
+    assert.equal(healthRes.status, 200);
+    const health = await healthRes.json();
+    assert.equal(health.status, 'ok');
+    assert.equal(health.state_db_ok, true);
+
+    const exitCode = await new Promise<number | null>((resolve, reject) => {
+      const timeout = setTimeout(() => reject(new Error('Timed out waiting for SIGTERM exit')), 5000);
+      child.once('exit', (code) => {
+        clearTimeout(timeout);
+        resolve(code);
+      });
+      child.kill('SIGTERM');
+    });
+    assert.equal(exitCode, 0);
+  } finally {
+    if (child.exitCode === null) {
+      child.kill('SIGKILL');
+    }
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
